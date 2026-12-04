@@ -16,4 +16,12 @@ class LocalMetricsSyncPolicyTest {
         assertFalse(LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(1))
         assertFalse(LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(10))
     }
+
+    @Test
+    fun shouldNotOverwrite_whenAdjustInFlightOrEpochMoved() {
+        assertFalse(LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(0, inFlightAdjusts = 1))
+        assertFalse(
+            LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(0, localEpochUnchanged = false)
+        )
+    }
 }

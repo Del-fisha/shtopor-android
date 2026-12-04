@@ -56,6 +56,10 @@ import com.company.shtopor.vzvod.domain.LocalShiftMetrics
 import com.company.shtopor.vzvod.domain.OutboxMetricSyncPlanner
 import com.company.shtopor.vzvod.domain.PendingOutboxOp
 import com.company.shtopor.vzvod.domain.RoleResolver
+import com.company.shtopor.vzvod.domain.ShiftCounter
+import com.company.shtopor.vzvod.domain.ShiftCounterClock
+import com.company.shtopor.vzvod.domain.ShiftCounterMerge
+import com.company.shtopor.vzvod.domain.ShiftCounterValues
 import com.company.shtopor.vzvod.domain.ShiftMetricsLogic
 import com.company.shtopor.vzvod.notify.ShiftForegroundService
 import com.company.shtopor.vzvod.notify.ShiftNotificationManager
@@ -91,6 +95,10 @@ class VzvodRepository(
     }
 
     private val syncMutex = Mutex()
+    /** Чтение-изменение счётчиков и приём ответа сервера. Не держать вместе с [syncMutex]. */
+    private val metricsGate = Mutex()
+    private val counterClocks = HashMap<String, ShiftCounterClock>()
+    private val inFlightAdjusts = HashMap<String, Int>()
     private val checkableRoutesCache = java.util.concurrent.ConcurrentHashMap<String, List<BotCheckableRouteItem>>()
     private val routeCommandersCache = java.util.concurrent.ConcurrentHashMap<String, List<BotRouteCheckerOption>>()
 
@@ -333,9 +341,14 @@ class VzvodRepository(
     }
 
     suspend fun refreshShifts(): ApiResult<List<BotShiftItem>> {
+        val stampsAtFetch = metricsGate.withLock {
+            counterClocks.mapValues { it.value.stamp() }
+        }
         val result = safeApiCall { apiFactory.api().shifts(token()) }
         if (result is ApiResult.Ok) {
-            return ApiResult.Ok(reconcileShiftsFromServer(result.value.items.orEmpty()))
+            return ApiResult.Ok(
+                reconcileShiftsFromServer(result.value.items.orEmpty(), stampsAtFetch)
+            )
         }
         return when (result) {
             is ApiResult.Err -> {
@@ -353,7 +366,10 @@ class VzvodRepository(
      * Core — источник истины по открытой смене (endTime пустой).
      * Не делаем clear всех смен: из‑за этого только что созданная смена пропадала из APK.
      */
-    private suspend fun reconcileShiftsFromServer(items: List<BotShiftItem>): List<BotShiftItem> {
+    private suspend fun reconcileShiftsFromServer(
+        items: List<BotShiftItem>,
+        stampsAtFetch: Map<String, Long>
+    ): List<BotShiftItem> {
         val serverOpen = items.filter { it.isOpen }
         val serverOpenIds = serverOpen.map { it.id }.toSet()
         val serverIds = items.map { it.id }.toSet()
@@ -412,8 +428,16 @@ class VzvodRepository(
         } else {
             for (item in serverOpen) {
                 val pending = db.outboxDao().pendingCountForShift(item.id)
-                if (LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(pending)) {
-                    persistLocalMetrics(item)
+                metricsGate.withLock {
+                    val unchanged = clock(item.id).stamp() == (stampsAtFetch[item.id] ?: 0L)
+                    if (LocalMetricsSyncPolicy.shouldOverwriteLocalFromServer(
+                            pending,
+                            inFlight(item.id),
+                            unchanged
+                        )
+                    ) {
+                        persistLocalMetrics(item)
+                    }
                 }
             }
             // Только кэш — НЕ openShift()/refreshShifts (рекурсия → ANR).
@@ -471,6 +495,23 @@ class VzvodRepository(
                 hadFailure = true
                 continue
             }
+            // Пока летит прямой «±», абсолют не шлём: он записан со старой пары и затрёт второй счётчик.
+            val metrics = metricsGate.withLock {
+                if (inFlight(abs.shiftId) > 0) {
+                    null
+                } else {
+                    val m = db.cacheDao().localMetrics(abs.shiftId)
+                    if (m == null) {
+                        abs.metrics
+                    } else {
+                        LocalShiftMetrics(m.ibdr, m.migrant, m.statements, m.claims)
+                    }
+                }
+            }
+            if (metrics == null) {
+                hadFailure = true
+                continue
+            }
             // Помечаем consumed как IN_FLIGHT, чтобы параллельный sync не реплеил ±1.
             for (opId in abs.consumedOpIds) {
                 val op = byId[opId] ?: continue
@@ -481,18 +522,29 @@ class VzvodRepository(
                 routeId = cached.route,
                 typeOfShiftId = cached.typeOfShiftId,
                 startTime = cached.startTime,
-                ibdr = abs.metrics.ibdr,
-                migrant = abs.metrics.migrant,
-                countOfStatements = abs.metrics.statements,
-                countOfClaims = abs.metrics.claims
+                ibdr = metrics.ibdr,
+                migrant = metrics.migrant,
+                countOfStatements = metrics.statements,
+                countOfClaims = metrics.claims
             )
             val outcome = safeApiCall { api.updateShift(token, abs.shiftId, body) }
             when (outcome) {
                 is ApiResult.Ok -> {
-                    if (abs.consumedOpIds.isNotEmpty()) {
-                        dao.markDone(abs.consumedOpIds)
+                    val raced = metricsGate.withLock { inFlight(abs.shiftId) > 0 }
+                    if (raced) {
+                        // Прямой «±» успел изменить локальные числа. Этот абсолют мог записать старую пару.
+                        hadFailure = true
+                        for (opId in abs.consumedOpIds) {
+                            val op = byId[opId] ?: continue
+                            dao.update(op.copy(status = OutboxStatus.PENDING.name, lastError = null))
+                        }
+                        persistShiftJson(applyLocalOverlay(outcome.value))
+                    } else {
+                        if (abs.consumedOpIds.isNotEmpty()) {
+                            dao.markDone(abs.consumedOpIds)
+                        }
+                        persistShiftCache(outcome.value)
                     }
-                    persistShiftCache(outcome.value)
                 }
                 is ApiResult.Err -> {
                     hadFailure = true
@@ -628,151 +680,152 @@ class VzvodRepository(
     }
 
     /** ИБДР ± → только ibdr, endpoint /ibdr. */
-    suspend fun adjustIbdr(shiftId: String, delta: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val next = ShiftMetricsLogic.applyIbdrDelta(
-            ibdr = current.ibdr,
-            migrant = current.migrant,
-            delta = delta
-        )
-        if (next.ibdr == (current.ibdr ?: 0) && next.migrant == (current.migrant ?: 0)) {
-            return ApiResult.Ok(current)
-        }
-        val optimistic = current.copy(ibdr = next.ibdr, migrant = next.migrant)
-        return applyMetricDelta(
+    suspend fun adjustIbdr(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
+        applyOwnedDelta(
             shiftId = shiftId,
-            optimistic = optimistic,
+            owned = setOf(ShiftCounter.IBDR),
             opType = OutboxOpType.ADJUST_IBDR,
-            delta = delta
-        ) { token, id, body -> apiFactory.api().adjustIbdr(token, id, body) }
-    }
+            delta = delta,
+            apiCall = { token, id, body -> apiFactory.api().adjustIbdr(token, id, body) }
+        ) { current ->
+            val next = ShiftMetricsLogic.applyIbdrDelta(current.ibdr, current.migrant, delta)
+            if (next.ibdr == (current.ibdr ?: 0)) null
+            else current.copy(ibdr = next.ibdr)
+        }
 
     /** Мигрант ± → только migrant, endpoint /migrant. */
-    suspend fun adjustMigrant(shiftId: String, delta: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val next = ShiftMetricsLogic.applyMigrantDelta(
-            ibdr = current.ibdr,
-            migrant = current.migrant,
-            delta = delta
-        )
-        if (next.ibdr == (current.ibdr ?: 0) && next.migrant == (current.migrant ?: 0)) {
-            return ApiResult.Ok(current)
-        }
-        val optimistic = current.copy(ibdr = next.ibdr, migrant = next.migrant)
-        return applyMetricDelta(
+    suspend fun adjustMigrant(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
+        applyOwnedDelta(
             shiftId = shiftId,
-            optimistic = optimistic,
+            owned = setOf(ShiftCounter.MIGRANT),
             opType = OutboxOpType.ADJUST_MIGRANT,
-            delta = delta
-        ) { token, id, body -> apiFactory.api().adjustMigrant(token, id, body) }
-    }
+            delta = delta,
+            apiCall = { token, id, body -> apiFactory.api().adjustMigrant(token, id, body) }
+        ) { current ->
+            val next = ShiftMetricsLogic.applyMigrantDelta(current.ibdr, current.migrant, delta)
+            if (next.migrant == (current.migrant ?: 0)) null
+            else current.copy(migrant = next.migrant)
+        }
 
     /** Мигрант + ИБДР ± → оба поля, endpoint /migrant-and-ibdr. */
-    suspend fun adjustMigrantAndIbdr(shiftId: String, delta: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(
-            ibdr = current.ibdr,
-            migrant = current.migrant,
-            delta = delta
-        )
-        if (next.ibdr == (current.ibdr ?: 0) && next.migrant == (current.migrant ?: 0)) {
-            return ApiResult.Ok(current)
-        }
-        val optimistic = current.copy(ibdr = next.ibdr, migrant = next.migrant)
-        return applyMetricDelta(
+    suspend fun adjustMigrantAndIbdr(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
+        applyOwnedDelta(
             shiftId = shiftId,
-            optimistic = optimistic,
+            owned = setOf(ShiftCounter.IBDR, ShiftCounter.MIGRANT),
             opType = OutboxOpType.ADJUST_MIGRANT_AND_IBDR,
-            delta = delta
-        ) { token, id, body -> apiFactory.api().adjustMigrantAndIbdr(token, id, body) }
-    }
+            delta = delta,
+            apiCall = { token, id, body -> apiFactory.api().adjustMigrantAndIbdr(token, id, body) }
+        ) { current ->
+            val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(current.ibdr, current.migrant, delta)
+            if (next.ibdr == (current.ibdr ?: 0) && next.migrant == (current.migrant ?: 0)) null
+            else current.copy(ibdr = next.ibdr, migrant = next.migrant)
+        }
 
-    suspend fun adjustStatements(shiftId: String, delta: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val next = ShiftMetricsLogic.applyDelta(current.countOfStatements, delta)
-        if (next == (current.countOfStatements ?: 0)) return ApiResult.Ok(current)
-        val optimistic = current.copy(countOfStatements = next)
-        return applyMetricDelta(
+    suspend fun adjustStatements(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
+        applyOwnedDelta(
             shiftId = shiftId,
-            optimistic = optimistic,
+            owned = setOf(ShiftCounter.STATEMENTS),
             opType = OutboxOpType.ADJUST_STATEMENTS,
-            delta = delta
-        ) { token, id, body -> apiFactory.api().adjustStatements(token, id, body) }
-    }
+            delta = delta,
+            apiCall = { token, id, body -> apiFactory.api().adjustStatements(token, id, body) }
+        ) { current ->
+            val next = ShiftMetricsLogic.applyDelta(current.countOfStatements, delta)
+            if (next == (current.countOfStatements ?: 0)) null
+            else current.copy(countOfStatements = next)
+        }
 
-    suspend fun adjustClaims(shiftId: String, delta: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val next = ShiftMetricsLogic.applyDelta(current.countOfClaims, delta)
-        if (next == (current.countOfClaims ?: 0)) return ApiResult.Ok(current)
-        val optimistic = current.copy(countOfClaims = next)
-        return applyMetricDelta(
+    suspend fun adjustClaims(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
+        applyOwnedDelta(
             shiftId = shiftId,
-            optimistic = optimistic,
+            owned = setOf(ShiftCounter.CLAIMS),
             opType = OutboxOpType.ADJUST_CLAIMS,
-            delta = delta
-        ) { token, id, body -> apiFactory.api().adjustClaims(token, id, body) }
-    }
+            delta = delta,
+            apiCall = { token, id, body -> apiFactory.api().adjustClaims(token, id, body) }
+        ) { current ->
+            val next = ShiftMetricsLogic.applyDelta(current.countOfClaims, delta)
+            if (next == (current.countOfClaims ?: 0)) null
+            else current.copy(countOfClaims = next)
+        }
 
     suspend fun createAdminViolation(shiftId: String, impactId: Int, articleId: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val optimistic = current.copy(
-            administrativeViolationsCount = (current.administrativeViolationsCount ?: 0) + 1
-        )
-        cacheShift(optimistic)
-        persistLocalMetrics(optimistic)
-        val body = BotAdministrativeViolationCreateRequest(impactId, articleId)
+        val ready = stageViolation(shiftId, ShiftCounter.ADMIN) { current ->
+            current.copy(administrativeViolationsCount = (current.administrativeViolationsCount ?: 0) + 1)
+        } ?: return ApiResult.Err(404, "Смена не найдена")
+        val payload = moshi.adapter(AdminPayload::class.java).toJson(AdminPayload(shiftId, impactId, articleId))
         if (!networkMonitor.isOnlineNow() || shiftId.startsWith("local-")) {
-            enqueue(
-                OutboxOpType.CREATE_ADMIN_VIOLATION,
-                moshi.adapter(AdminPayload::class.java).toJson(AdminPayload(shiftId, impactId, articleId)),
-                shiftId
-            )
-            return ApiResult.Ok(optimistic)
+            enqueue(OutboxOpType.CREATE_ADMIN_VIOLATION, payload, shiftId)
+            return ApiResult.Ok(ready.optimistic)
         }
-        val result = safeApiCall { apiFactory.api().createAdminViolation(token(), shiftId, body) }
-        if (result is ApiResult.Ok) {
-            cacheShift(result.value)
-            persistLocalMetrics(result.value)
-        } else if (result is ApiResult.Err && result.offline) {
-            enqueue(
-                OutboxOpType.CREATE_ADMIN_VIOLATION,
-                moshi.adapter(AdminPayload::class.java).toJson(AdminPayload(shiftId, impactId, articleId)),
-                shiftId
+        return finishViolation(shiftId, ready, setOf(ShiftCounter.ADMIN)) {
+            apiFactory.api().createAdminViolation(
+                token(),
+                shiftId,
+                BotAdministrativeViolationCreateRequest(impactId, articleId)
             )
-            return ApiResult.Ok(optimistic)
+        }.let { result ->
+            if (result is ApiResult.Err && result.offline) {
+                enqueue(OutboxOpType.CREATE_ADMIN_VIOLATION, payload, shiftId)
+                ApiResult.Ok(ready.optimistic)
+            } else {
+                result
+            }
         }
-        return result
     }
 
     suspend fun createCriminalViolation(shiftId: String, impactId: Int, typeId: Int): ApiResult<BotShiftItem> {
-        val current = requireShift(shiftId) ?: return ApiResult.Err(404, "Смена не найдена")
-        val optimistic = current.copy(
-            criminalViolationsCount = (current.criminalViolationsCount ?: 0) + 1
-        )
-        cacheShift(optimistic)
-        persistLocalMetrics(optimistic)
-        val body = BotCriminalViolationCreateRequest(impactId, typeId)
+        val ready = stageViolation(shiftId, ShiftCounter.CRIMINAL) { current ->
+            current.copy(criminalViolationsCount = (current.criminalViolationsCount ?: 0) + 1)
+        } ?: return ApiResult.Err(404, "Смена не найдена")
+        val payload = moshi.adapter(CriminalPayload::class.java)
+            .toJson(CriminalPayload(shiftId, impactId, typeId))
         if (!networkMonitor.isOnlineNow() || shiftId.startsWith("local-")) {
-            enqueue(
-                OutboxOpType.CREATE_CRIMINAL_VIOLATION,
-                moshi.adapter(CriminalPayload::class.java).toJson(CriminalPayload(shiftId, impactId, typeId)),
-                shiftId
-            )
-            return ApiResult.Ok(optimistic)
+            enqueue(OutboxOpType.CREATE_CRIMINAL_VIOLATION, payload, shiftId)
+            return ApiResult.Ok(ready.optimistic)
         }
-        val result = safeApiCall { apiFactory.api().createCriminalViolation(token(), shiftId, body) }
-        if (result is ApiResult.Ok) {
-            cacheShift(result.value)
-            persistLocalMetrics(result.value)
-        } else if (result is ApiResult.Err && result.offline) {
-            enqueue(
-                OutboxOpType.CREATE_CRIMINAL_VIOLATION,
-                moshi.adapter(CriminalPayload::class.java).toJson(CriminalPayload(shiftId, impactId, typeId)),
-                shiftId
+        return finishViolation(shiftId, ready, setOf(ShiftCounter.CRIMINAL)) {
+            apiFactory.api().createCriminalViolation(
+                token(),
+                shiftId,
+                BotCriminalViolationCreateRequest(impactId, typeId)
             )
-            return ApiResult.Ok(optimistic)
+        }.let { result ->
+            if (result is ApiResult.Err && result.offline) {
+                enqueue(OutboxOpType.CREATE_CRIMINAL_VIOLATION, payload, shiftId)
+                ApiResult.Ok(ready.optimistic)
+            } else {
+                result
+            }
         }
-        return result
+    }
+
+    private suspend fun stageViolation(
+        shiftId: String,
+        field: ShiftCounter,
+        optimisticOf: (BotShiftItem) -> BotShiftItem
+    ): CounterStage.Ready? = metricsGate.withLock {
+        val current = requireShift(shiftId) ?: return@withLock null
+        val optimistic = optimisticOf(current)
+        cacheShift(optimistic)
+        CounterStage.Ready(optimistic, clock(shiftId).bump(setOf(field)))
+    }
+
+    private suspend fun finishViolation(
+        shiftId: String,
+        ready: CounterStage.Ready,
+        owned: Set<ShiftCounter>,
+        apiCall: suspend () -> BotShiftItem
+    ): ApiResult<BotShiftItem> {
+        metricsGate.withLock { beginFlight(shiftId) }
+        try {
+            val result = safeApiCall { apiCall() }
+            if (result is ApiResult.Ok) {
+                val merged = metricsGate.withLock { mergeLocked(result.value, owned, ready.captured) }
+                return ApiResult.Ok(merged)
+            }
+            return result
+        } finally {
+            metricsGate.withLock { endFlight(shiftId) }
+        }
     }
 
     suspend fun violationOptions(): ApiResult<BotViolationOptionsResponse> {
@@ -1049,35 +1102,121 @@ class VzvodRepository(
         return result
     }
 
-    private suspend fun applyMetricDelta(
+    private sealed interface CounterStage {
+        data class Unchanged(val shift: BotShiftItem) : CounterStage
+        data class Ready(
+            val optimistic: BotShiftItem,
+            val captured: Map<ShiftCounter, Long>
+        ) : CounterStage
+    }
+
+    /**
+     * Оптимистичная запись под замком, затем сеть.
+     * Ответ подменяет только свои поля и только если их с тех пор не меняли.
+     */
+    private suspend fun applyOwnedDelta(
         shiftId: String,
-        optimistic: BotShiftItem,
+        owned: Set<ShiftCounter>,
         opType: OutboxOpType,
         delta: Int,
-        apiCall: suspend (token: String, shiftId: String, body: BotShiftMetricDeltaRequest) -> BotShiftItem
+        apiCall: suspend (token: String, shiftId: String, body: BotShiftMetricDeltaRequest) -> BotShiftItem,
+        optimisticOf: (BotShiftItem) -> BotShiftItem?
     ): ApiResult<BotShiftItem> {
-        cacheShift(optimistic)
-        persistLocalMetrics(optimistic)
-        val payload = """{"shiftId":"$shiftId","delta":$delta}"""
+        val staged = metricsGate.withLock {
+            val current = requireShift(shiftId) ?: return@withLock null
+            val optimistic = optimisticOf(current) ?: return@withLock CounterStage.Unchanged(current)
+            cacheShift(optimistic)
+            CounterStage.Ready(optimistic, clock(shiftId).bump(owned))
+        } ?: return ApiResult.Err(404, "Смена не найдена")
 
+        val ready = when (staged) {
+            is CounterStage.Unchanged -> return ApiResult.Ok(staged.shift)
+            is CounterStage.Ready -> staged
+        }
+        val payload = """{"shiftId":"$shiftId","delta":$delta}"""
         if (!networkMonitor.isOnlineNow() || shiftId.startsWith("local-")) {
             enqueue(opType, payload, shiftId)
-            return ApiResult.Ok(optimistic)
+            return ApiResult.Ok(ready.optimistic)
         }
-        val result = safeApiCall { apiCall(token(), shiftId, BotShiftMetricDeltaRequest(delta)) }
-        if (result is ApiResult.Ok) {
-            cacheShift(result.value)
-            persistLocalMetrics(result.value)
+
+        metricsGate.withLock { beginFlight(shiftId) }
+        var flightOpen = true
+        try {
+            val result = safeApiCall { apiCall(token(), shiftId, BotShiftMetricDeltaRequest(delta)) }
+            if (result is ApiResult.Ok) {
+                val merged = metricsGate.withLock {
+                    mergeLocked(result.value, owned, ready.captured)
+                }
+                return ApiResult.Ok(merged)
+            }
+            // Таймаут после успеха на Core: в очередь уходит абсолют из local_metrics, не повтор ±1.
+            if (result is ApiResult.Err) {
+                metricsGate.withLock {
+                    endFlight(shiftId)
+                    flightOpen = false
+                }
+                enqueue(opType, payload, shiftId)
+                return ApiResult.Ok(ready.optimistic)
+            }
             return result
+        } finally {
+            if (flightOpen) {
+                metricsGate.withLock { endFlight(shiftId) }
+            }
         }
-        // Ошибка/таймаут: в очередь. Flush шлёт абсолют из local_metrics (не реплей ±1),
-        // поэтому повтор после уже принятого на Core запроса не накручивает счётчик.
-        if (result is ApiResult.Err) {
-            enqueue(opType, payload, shiftId)
-            return ApiResult.Ok(optimistic)
-        }
-        return result
     }
+
+    /** Вызывать только под [metricsGate]. */
+    private suspend fun mergeLocked(
+        server: BotShiftItem,
+        owned: Set<ShiftCounter>,
+        captured: Map<ShiftCounter, Long>
+    ): BotShiftItem {
+        val local = requireShift(server.id) ?: server
+        val merged = server.withCounters(
+            ShiftCounterMerge.merge(
+                local = local.counters(),
+                server = server.counters(),
+                owned = owned,
+                capturedEpoch = captured,
+                currentEpoch = clock(server.id).current()
+            )
+        )
+        cacheShift(merged)
+        return merged
+    }
+
+    private fun clock(shiftId: String): ShiftCounterClock =
+        counterClocks.getOrPut(shiftId) { ShiftCounterClock() }
+
+    private fun inFlight(shiftId: String): Int = inFlightAdjusts[shiftId] ?: 0
+
+    private fun beginFlight(shiftId: String) {
+        inFlightAdjusts[shiftId] = inFlight(shiftId) + 1
+    }
+
+    private fun endFlight(shiftId: String) {
+        val left = inFlight(shiftId) - 1
+        if (left <= 0) inFlightAdjusts.remove(shiftId) else inFlightAdjusts[shiftId] = left
+    }
+
+    private fun BotShiftItem.counters() = ShiftCounterValues(
+        ibdr = ibdr ?: 0,
+        migrant = migrant ?: 0,
+        statements = countOfStatements ?: 0,
+        claims = countOfClaims ?: 0,
+        admin = administrativeViolationsCount ?: 0,
+        criminal = criminalViolationsCount ?: 0
+    )
+
+    private fun BotShiftItem.withCounters(values: ShiftCounterValues) = copy(
+        ibdr = values.ibdr,
+        migrant = values.migrant,
+        countOfStatements = values.statements,
+        countOfClaims = values.claims,
+        administrativeViolationsCount = values.admin,
+        criminalViolationsCount = values.criminal
+    )
 
     private suspend fun requireShift(shiftId: String): BotShiftItem? {
         db.cacheDao().shiftById(shiftId)?.let {
@@ -1123,7 +1262,7 @@ class VzvodRepository(
         )
     }
 
-    private suspend fun persistShiftCache(shift: BotShiftItem) {
+    private suspend fun persistShiftJson(shift: BotShiftItem) {
         db.cacheDao().upsertShift(
             CachedShiftEntity(
                 id = shift.id,
@@ -1132,6 +1271,10 @@ class VzvodRepository(
                 isOpen = shift.isOpen
             )
         )
+    }
+
+    private suspend fun persistShiftCache(shift: BotShiftItem) {
+        persistShiftJson(shift)
         persistLocalMetrics(shift)
     }
 
