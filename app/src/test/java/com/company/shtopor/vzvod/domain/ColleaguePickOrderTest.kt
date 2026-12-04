@@ -7,19 +7,31 @@ import org.junit.Test
 class ColleaguePickOrderTest {
 
     @Test
-    fun postThenLastName() {
-        val policeman = colleague("2", "Андреев А. А.", "D")
-        val commander = colleague("1", "Яковлев Я. Я.", "C")
-        val intern = colleague("3", "Борисов Б. Б.", "E")
+    fun ownDepartment_thenOther_thenNone_thenLastName() {
+        val otherEarly = colleague("1", "Андреев А. А.", 2)
+        val none = colleague("2", "Борисов Б. Б.", null)
+        val ownLate = colleague("3", "Яковлев Я. Я.", 1)
+        val ownEarly = colleague("4", "Сидоров С. С.", 1)
 
-        val sorted = listOf(policeman, intern, commander).sortedForShiftPartnerPick()
+        val sorted = listOf(otherEarly, none, ownLate, ownEarly).sortedForShiftPartnerPick(1)
 
-        assertEquals(listOf(commander, policeman, intern), sorted)
+        assertEquals(listOf(ownEarly, ownLate, otherEarly, none), sorted)
     }
 
-    private fun colleague(id: String, name: String, post: String) = BotColleagueItem(
+    @Test
+    fun withoutOwnDepartment_departmentsStayTogetherBeforeNone() {
+        val none = colleague("1", "Алексеев А. А.", 0)
+        val second = colleague("2", "Яковлев Я. Я.", 2)
+        val first = colleague("3", "Борисов Б. Б.", 1)
+
+        val sorted = listOf(none, second, first).sortedForShiftPartnerPick(null)
+
+        assertEquals(listOf(first, second, none), sorted)
+    }
+
+    private fun colleague(id: String, name: String, department: Int?) = BotColleagueItem(
         serviceInfoId = id,
         label = name,
-        post = post
+        department = department
     )
 }

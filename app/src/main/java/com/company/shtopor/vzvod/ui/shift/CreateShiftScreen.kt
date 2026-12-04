@@ -86,7 +86,10 @@ fun CreateShiftScreen(
     fun loadColleagues() {
         scope.launch {
             when (val r = container.repository.colleagues(preferredDept)) {
-                is ApiResult.Ok -> colleagues = r.value.sortedForShiftPartnerPick()
+                is ApiResult.Ok -> {
+                    val myDepartment = container.repository.cachedProfile()?.departmentNumber
+                    colleagues = r.value.sortedForShiftPartnerPick(myDepartment)
+                }
                 is ApiResult.Err -> error = r.userMessage()
             }
         }
