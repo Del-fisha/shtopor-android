@@ -131,6 +131,7 @@ data class BotShiftItem(
     val countOfClaims: Int? = 0,
     val ibdr: Int? = 0,
     val migrant: Int? = 0,
+    val migrantAndIbdr: Int? = 0,
     val administrativeViolationsCount: Int? = 0,
     val criminalViolationsCount: Int? = 0,
     val partnerServiceInfoId: String? = null,
@@ -150,7 +151,8 @@ data class BotShiftUpsertRequest(
     val countOfStatements: Int? = null,
     val countOfClaims: Int? = null,
     val ibdr: Int? = null,
-    val migrant: Int? = null
+    val migrant: Int? = null,
+    val migrantAndIbdr: Int? = null
 )
 
 data class BotShiftEndTimeRequest(val endTime: String)

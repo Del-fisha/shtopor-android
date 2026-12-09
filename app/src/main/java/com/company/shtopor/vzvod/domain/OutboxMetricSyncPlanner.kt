@@ -14,7 +14,8 @@ data class LocalShiftMetrics(
     val ibdr: Int,
     val migrant: Int,
     val statements: Int,
-    val claims: Int
+    val claims: Int,
+    val migrantAndIbdr: Int = 0
 )
 
 data class MetricAbsoluteSync(

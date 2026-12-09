@@ -36,9 +36,10 @@ class ShiftMetricsLogicTest {
 
     @Test
     fun applyMigrantAndIbdrDelta_plus_incrementsBoth() {
-        val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(ibdr = 2, migrant = 1, delta = 1)
+        val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(ibdr = 2, migrant = 1, delta = 1, both = 4)
         assertEquals(3, next.ibdr)
         assertEquals(2, next.migrant)
+        assertEquals(5, next.migrantAndIbdr)
     }
 
     @Test

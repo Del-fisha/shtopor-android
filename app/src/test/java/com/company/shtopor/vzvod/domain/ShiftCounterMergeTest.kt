@@ -58,6 +58,21 @@ class ShiftCounterMergeTest {
     }
 
     @Test
+    fun ibdrResponse_keepsOwnBothCounter() {
+        val localBoth = local.copy(migrantAndIbdr = 3)
+        val server = localBoth.copy(ibdr = 9, migrantAndIbdr = 1)
+        val merged = ShiftCounterMerge.merge(
+            local = localBoth,
+            server = server,
+            owned = setOf(ShiftCounter.IBDR),
+            capturedEpoch = mapOf(ShiftCounter.IBDR to 1L),
+            currentEpoch = mapOf(ShiftCounter.IBDR to 1L)
+        )
+        assertEquals(9, merged.ibdr)
+        assertEquals(3, merged.migrantAndIbdr)
+    }
+
+    @Test
     fun bothOwned_takesServerForEachFreshField() {
         val server = local.copy(ibdr = 8, migrant = 9)
         val merged = ShiftCounterMerge.merge(

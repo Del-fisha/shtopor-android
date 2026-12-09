@@ -472,7 +472,13 @@ class VzvodRepository(
             .distinct()
             .mapNotNull { sid ->
                 val m = db.cacheDao().localMetrics(sid) ?: return@mapNotNull null
-                sid to LocalShiftMetrics(m.ibdr, m.migrant, m.statements, m.claims)
+                sid to LocalShiftMetrics(
+                    m.ibdr,
+                    m.migrant,
+                    m.statements,
+                    m.claims,
+                    m.migrantAndIbdr
+                )
             }
             .toMap()
         val plan = OutboxMetricSyncPlanner.plan(pendingOps, localByShift)
@@ -504,7 +510,13 @@ class VzvodRepository(
                     if (m == null) {
                         abs.metrics
                     } else {
-                        LocalShiftMetrics(m.ibdr, m.migrant, m.statements, m.claims)
+                        LocalShiftMetrics(
+                            m.ibdr,
+                            m.migrant,
+                            m.statements,
+                            m.claims,
+                            m.migrantAndIbdr
+                        )
                     }
                 }
             }
@@ -525,7 +537,8 @@ class VzvodRepository(
                 ibdr = metrics.ibdr,
                 migrant = metrics.migrant,
                 countOfStatements = metrics.statements,
-                countOfClaims = metrics.claims
+                countOfClaims = metrics.claims,
+                migrantAndIbdr = metrics.migrantAndIbdr
             )
             val outcome = safeApiCall { api.updateShift(token, abs.shiftId, body) }
             when (outcome) {
@@ -707,18 +720,33 @@ class VzvodRepository(
             else current.copy(migrant = next.migrant)
         }
 
-    /** Мигрант + ИБДР ± → оба поля, endpoint /migrant-and-ibdr. */
+    /** Мигрант + ИБДР ± → ibdr, migrant и свой счётчик. Чужие кнопки его не двигают. */
     suspend fun adjustMigrantAndIbdr(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
         applyOwnedDelta(
             shiftId = shiftId,
-            owned = setOf(ShiftCounter.IBDR, ShiftCounter.MIGRANT),
+            owned = setOf(ShiftCounter.IBDR, ShiftCounter.MIGRANT, ShiftCounter.MIGRANT_AND_IBDR),
             opType = OutboxOpType.ADJUST_MIGRANT_AND_IBDR,
             delta = delta,
             apiCall = { token, id, body -> apiFactory.api().adjustMigrantAndIbdr(token, id, body) }
         ) { current ->
-            val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(current.ibdr, current.migrant, delta)
-            if (next.ibdr == (current.ibdr ?: 0) && next.migrant == (current.migrant ?: 0)) null
-            else current.copy(ibdr = next.ibdr, migrant = next.migrant)
+            val next = ShiftMetricsLogic.applyMigrantAndIbdrDelta(
+                current.ibdr,
+                current.migrant,
+                delta,
+                current.migrantAndIbdr
+            )
+            if (next.ibdr == (current.ibdr ?: 0) &&
+                next.migrant == (current.migrant ?: 0) &&
+                next.migrantAndIbdr == (current.migrantAndIbdr ?: 0)
+            ) {
+                null
+            } else {
+                current.copy(
+                    ibdr = next.ibdr,
+                    migrant = next.migrant,
+                    migrantAndIbdr = next.migrantAndIbdr
+                )
+            }
         }
 
     suspend fun adjustStatements(shiftId: String, delta: Int): ApiResult<BotShiftItem> =
@@ -1206,7 +1234,8 @@ class VzvodRepository(
         statements = countOfStatements ?: 0,
         claims = countOfClaims ?: 0,
         admin = administrativeViolationsCount ?: 0,
-        criminal = criminalViolationsCount ?: 0
+        criminal = criminalViolationsCount ?: 0,
+        migrantAndIbdr = migrantAndIbdr ?: 0
     )
 
     private fun BotShiftItem.withCounters(values: ShiftCounterValues) = copy(
@@ -1215,7 +1244,8 @@ class VzvodRepository(
         countOfStatements = values.statements,
         countOfClaims = values.claims,
         administrativeViolationsCount = values.admin,
-        criminalViolationsCount = values.criminal
+        criminalViolationsCount = values.criminal,
+        migrantAndIbdr = values.migrantAndIbdr
     )
 
     private suspend fun requireShift(shiftId: String): BotShiftItem? {
@@ -1231,6 +1261,7 @@ class VzvodRepository(
         return shift.copy(
             migrant = local.migrant,
             ibdr = local.ibdr,
+            migrantAndIbdr = local.migrantAndIbdr,
             countOfStatements = local.statements,
             countOfClaims = local.claims,
             administrativeViolationsCount = local.adminCount,
@@ -1248,6 +1279,7 @@ class VzvodRepository(
                 claims = shift.countOfClaims ?: 0,
                 adminCount = shift.administrativeViolationsCount ?: 0,
                 criminalCount = shift.criminalViolationsCount ?: 0,
+                migrantAndIbdr = shift.migrantAndIbdr ?: 0,
                 updatedAt = System.currentTimeMillis()
             )
         )

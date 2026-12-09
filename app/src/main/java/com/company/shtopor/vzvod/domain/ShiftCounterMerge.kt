@@ -8,6 +8,7 @@ package com.company.shtopor.vzvod.domain
 enum class ShiftCounter {
     IBDR,
     MIGRANT,
+    MIGRANT_AND_IBDR,
     STATEMENTS,
     CLAIMS,
     ADMIN,
@@ -20,11 +21,13 @@ data class ShiftCounterValues(
     val statements: Int,
     val claims: Int,
     val admin: Int,
-    val criminal: Int
+    val criminal: Int,
+    val migrantAndIbdr: Int = 0
 ) {
     fun get(field: ShiftCounter): Int = when (field) {
         ShiftCounter.IBDR -> ibdr
         ShiftCounter.MIGRANT -> migrant
+        ShiftCounter.MIGRANT_AND_IBDR -> migrantAndIbdr
         ShiftCounter.STATEMENTS -> statements
         ShiftCounter.CLAIMS -> claims
         ShiftCounter.ADMIN -> admin
@@ -34,6 +37,7 @@ data class ShiftCounterValues(
     fun with(field: ShiftCounter, value: Int): ShiftCounterValues = when (field) {
         ShiftCounter.IBDR -> copy(ibdr = value)
         ShiftCounter.MIGRANT -> copy(migrant = value)
+        ShiftCounter.MIGRANT_AND_IBDR -> copy(migrantAndIbdr = value)
         ShiftCounter.STATEMENTS -> copy(statements = value)
         ShiftCounter.CLAIMS -> copy(claims = value)
         ShiftCounter.ADMIN -> copy(admin = value)

@@ -546,7 +546,7 @@ private fun buildStepperCells(
         )
         metrics += StepperCell(
             label = "Мигрант + ИБДР",
-            value = minOf(current.ibdr ?: 0, current.migrant ?: 0),
+            value = current.migrantAndIbdr ?: 0,
             onInc = { onMetric { container.repository.adjustMigrantAndIbdr(current.id, 1) } },
             onDec = { onMetric { container.repository.adjustMigrantAndIbdr(current.id, -1) } }
         )

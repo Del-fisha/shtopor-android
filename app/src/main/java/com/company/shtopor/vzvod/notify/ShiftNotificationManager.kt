@@ -178,6 +178,7 @@ object ShiftNotificationManager {
             checkingSummary(routes)
         } else {
             "ИБДР ${shift.ibdr ?: 0} · мигрант ${shift.migrant ?: 0} · " +
+                "ИБДР+мигрант ${shift.migrantAndIbdr ?: 0} · " +
                 "АП ${shift.administrativeViolationsCount ?: 0} · УП ${shift.criminalViolationsCount ?: 0}"
         }
 
@@ -204,6 +205,7 @@ object ShiftNotificationManager {
         val shiftId = shift.id
         val summary =
             "ИБДР ${shift.ibdr ?: 0} · мигрант ${shift.migrant ?: 0} · " +
+                "ИБДР+мигрант ${shift.migrantAndIbdr ?: 0} · " +
                 "АП ${shift.administrativeViolationsCount ?: 0} · УП ${shift.criminalViolationsCount ?: 0}"
         return RemoteViews(app.packageName, R.layout.notification_shift).apply {
             setTextViewText(

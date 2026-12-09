@@ -4,14 +4,15 @@ package com.company.shtopor.vzvod.domain
  * Счётчики смены:
  * - ИБДР ± → только ibdr
  * - Мигрант ± → только migrant
- * - Мигрант + ИБДР ± → оба поля
+ * - Мигрант + ИБДР ± → ibdr, migrant и собственный счётчик кнопки
  * - Заявки ± → countOfStatements
  * - Претензии ± → countOfClaims
  * - АП / УП → число сущностей (+1 при создании)
  */
 data class IbdCounters(
     val ibdr: Int,
-    val migrant: Int
+    val migrant: Int,
+    val migrantAndIbdr: Int = 0
 )
 
 object ShiftMetricsLogic {
@@ -26,10 +27,16 @@ object ShiftMetricsLogic {
     fun applyMigrantDelta(ibdr: Int?, migrant: Int?, delta: Int): IbdCounters =
         IbdCounters(ibdr = ibdr ?: 0, migrant = applyDelta(migrant, delta))
 
-    fun applyMigrantAndIbdrDelta(ibdr: Int?, migrant: Int?, delta: Int): IbdCounters =
+    fun applyMigrantAndIbdrDelta(
+        ibdr: Int?,
+        migrant: Int?,
+        delta: Int,
+        both: Int? = null
+    ): IbdCounters =
         IbdCounters(
             ibdr = applyDelta(ibdr, delta),
-            migrant = applyDelta(migrant, delta)
+            migrant = applyDelta(migrant, delta),
+            migrantAndIbdr = applyDelta(both, delta)
         )
 
     fun formatSummary(

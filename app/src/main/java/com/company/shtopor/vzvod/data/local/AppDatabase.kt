@@ -87,6 +87,7 @@ data class LocalMetricsEntity(
     val claims: Int = 0,
     val adminCount: Int = 0,
     val criminalCount: Int = 0,
+    val migrantAndIbdr: Int = 0,
     val updatedAt: Long
 )
 
@@ -197,7 +198,7 @@ interface CacheDao {
         CachedVacationsEntity::class,
         LocalMetricsEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
